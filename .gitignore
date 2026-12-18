@@ -1,0 +1,37 @@
+# Секреты и локальное окружение
+.env
+*.local
+test_photos
+
+# Локальные данные приложения: база, эталонные лица, выгрузки
+data/
+
+# Логи проверочных прогонов
+*.log
+
+# Python
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Временные рабочие файлы и логи прогонов (_probe.py, _q.sql, _runsql.py и т.п.).
+# Слева ОБЯЗАТЕЛЬНО / - без якоря паттерн матчит на любом уровне и глушит
+# __init__.py (проверено: `_*.py` ловил app/__init__.py).
+/_*.py
+/_*.md
+/_*.json
+/_*.txt
+/_*.sql
+/_*.bat
+/pull.log
+/manifest.txt
+
+/my_checks
