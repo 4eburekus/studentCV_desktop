@@ -1,16 +1,16 @@
-# Сборка поставки (Я.В.К.А.exe + портативная папка)
-
-План на основе фактической проверки окружения и кода. Сборка **не выполнялась**:
-`PyInstaller` в `.venv` отсутствует, как и Inno Setup. Всё ниже — подготовлено, но
-не собрано.
-
----
-
 ## 1. Целевая раскладка
 
 ```
-studentCV-Я.В.К.А/
+studentCV-YaVKA-setup-1.0.0.exe     ~299 МБ ─ файл установщика приложения
+```
+
+Структура приложения после установки
+
+```
+studentCV-Я.В.К.А/       ~655 МБ
 ├── Я.В.К.А.exe          точка входа, --windowed (без консоли)
+├── unins000.dat
+├── unins000.exe         удаление приложения
 ├── _internal/           Qt6*.dll, plugins (platforms, styles), cv2, onnxruntime,
 │                        numpy, scipy, skimage, insightface, cv_module/insightface/
 ├── models/buffalo_l/    det_10g.onnx (16.9 МБ) + w600k_r50.onnx (174.4 МБ)
@@ -20,78 +20,18 @@ studentCV-Я.В.К.А/
 Модели и данные **не заворачиваются в exe**: `config.resolve_paths()` ждёт их рядом
 с exe, и папка `models/` остаётся заменяемой без пересборки.
 
-Оценка размера: ~0.58 GiB пакетов + 191 МБ моделей → **порядка 0.8 GiB** до сжатия
-установщиком.
-
 ---
 
-## 2. Что уже подготовлено в коде
+## 2. Cборка по шагам
 
-| Файл | Что делает |
-|---|---|
-| `attendance_app/config.py` | `FROZEN`, `SOURCE_DIR`, `Paths`, `resolve_paths()` — корни поставки; `MODELS_DIR`, `bundled_model_dir()` |
-| `attendance_app/cv_service.py` | `_point_models_at_bundle()` — направляет `FaceAnalysis` в `models/` рядом с exe |
-| `main.py` | `write_crash_log()` + `show_error()` — ошибка запуска видна, хотя консоли нет |
-| `yavka.spec` | onedir-сборка: `collect_all` для cv2/onnxruntime/numpy/PIL/openpyxl/insightface/skimage/scipy, `--add-data` для `cv_module`, hiddenimports |
-| `prepare_bundle.py` | кладёт модели в поставку и проверяет её целостность |
-| `installer/yavka.iss` | Inno Setup: установка, ярлыки, удаление с вопросом о данных |
-| `requirements-build.txt` | зависимости сборки (отдельно от боевых) |
-| `tests/test_frozen_paths.py` | 17 тестов на frozen-пути и подмену моделей |
-| `.gitignore` | добавлены `/build/` и `/dist/` |
-
-### Решения, принятые по факту проверки
-
-**`Qt6Pdf.dll` собирать не нужно, но PDF-риск переехал в плагин.** В
-PySide6-Essentials 6.12.1 файла `Qt6Pdf*.dll` нет вообще, а `QPdfWriter` живёт в
-**`QtGui`** (`QtGui.QPdfWriter.__module__ == 'PySide6.QtGui'`). Выгрузка PDF
-работает на текущем venv — подтверждено прогоном `import_export.export_pdf()`,
-который пишет валидный `%PDF-`.
-
-Но в `PySide6/plugins/imageformats/` лежит **`qpdf.dll`** — плагин, через который
-Qt читает и пишет PDF. Отдельным модулем он не является и в `.spec` не перечислен,
-поэтому зависит от того, подхватит ли его хук PySide6 вместе с остальными
-imageformats. Именно его проверяет `prepare_bundle.py`, и именно он — то место,
-где спецификация про «Qt6Pdf.dll» была права по сути, но называла не тот файл.
-
-Для сравнения: всего `Qt6*.dll` в venv 88.8 MiB, из них нужные приложению
-(Core/Gui/Widgets/Svg/Concurrent/DBus) — 26.9 MiB. Остальное (Qml/Quick — 43.5 MiB,
-плюс папка `qml/` 11.9 MiB) выкинуто в `EXCLUDES`.
-
-**`cv_module` не изменён.** README (строка 7) запрещает правки готового CV-модуля.
-Вместо правки `face.py` подменяется `cv_face.FaceAnalysis` — тот же приём, что уже
-используется для `cv_face.PROVIDERS`. Работает, потому что `insightface` принимает
-**прямой путь к папке** в аргументе `name` (`face_analysis.py:116-120`: если
-`Path(name).is_dir()` — используется как `model_dir`, скачивание не вызывается).
-
-**`scipy` и `scikit-image` исключить нельзя.** Проверено блокировкой импорта:
-`insightface/app/face_analysis.py` тянет `face_align.py`, а тот на верхнем уровне
-импортирует `skimage.transform`, `skimage.util`, `scipy.ndimage`
-(`_geometric.py:9`). Это ~147 МБ, которые неизбежно попадут в поставку.
-
-**Модели — ровно два файла.** Полный `buffalo_l` весит 341 МБ (5 файлов), но
-приложение читает только детектор и recognition (`allowed_modules=["detection",
-"recognition"]`). Проверено эмпирически: два файла в отдельной папке, `~/.insightface`
-спрятан — `FaceAnalysis` загружается и делает инференс.
-
-**Кириллица в путях безопасна.** Папка поставки `studentCV-Я.В.К.А` и имя exe
-`Я.В.К.А.exe` — проверено: `ort.InferenceSession`, `onnx.load` и `FaceAnalysis`
-грузят модель из пути `C:\Users\Пользователь\...\Кириллица ЯВКА models\`.
-
----
-
-## 3. Шаги сборки
-
-### 3.1 Установить сборщик (нужна сеть)
+### 2.1 Установить сборщик (нужна сеть)
 
 ```bat
 .venv\Scripts\python.exe -m pip install -r requirements-build.txt
 winget install JRSoftware.InnoSetup
 ```
 
-`PyInstaller` и `pyinstaller-hooks-contrib` в `.venv` сейчас отсутствуют — это
-подтверждено `importlib.util.find_spec()`.
-
-### 3.2 Собрать
+### 2.2 Собрать
 
 ```bat
 .venv\Scripts\pyinstaller.exe yavka.spec --noconfirm
@@ -102,9 +42,9 @@ winget install JRSoftware.InnoSetup
 раскладку. Если что-то из обязательного не уехало в `_internal` — скрипт печатает
 список и выходит с кодом 1.
 
-### 3.3 Проверить поставку (см. раздел 4)
+### 2.3 Проверить поставку (см. раздел 3)
 
-### 3.4 Собрать установщик
+### 2.4 Собрать установщик
 
 ```bat
 "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\yavka.iss
@@ -114,7 +54,7 @@ winget install JRSoftware.InnoSetup
 
 ---
 
-## 4. Проверка собранного exe — обязательна
+## 3. Проверка собранного exe — обязательна
 
 Прогнать нужно именно собранный exe, а не `python main.py`: половина рисков
 существовала только в заморозке.
@@ -144,48 +84,3 @@ winget install JRSoftware.InnoSetup
 
 Прогон тестов на исходниках (`437 passed, 9 skipped`) зелёный после всех правок —
 но он не заменяет проверку exe.
-
----
-
-## 5. Риски
-
-| Риск | Вероятность | Что делать |
-|---|---|---|
-| **SmartScreen / Defender** на неподписанном exe PyInstaller | Высокая | Объяснить пользователю «Подробнее → Выполнить в любом случае»; либо код-подпись (нужен сертификат). Это главный практический барьер «запустится на чужом машине» |
-| Недостача hiddenimports (cv_module грузится динамически) | Средняя | `prepare_bundle.py --check` + `data\startup-error.log` укажут точный модуль |
-| Qt-плагины не уехали в `_internal` | Низкая | `collect_all("PySide6")` не нужен — хук PySide6 их тащит; проверяется наличием `qwindows.dll` |
-| `scipy`/`skimage` раздувают поставку на 147 МБ | Факт | Устранить нельзя (см. раздел 2). Оптимизация на будущее: свой `face_align` вместо `insightface.alignment` |
-| `matplotlib`, `pandas`, `tkinter` случайно притащатся | Низкая | Уже в `EXCLUDES` в `.spec`; проверено блокировкой импорта — `insightface` от них не зависит |
-| `onnx` + protobuf (24 МБ) | Факт | Исключить **нельзя**: `insightface.model_zoo` читает `.onnx` через `onnx.load` — проверено блокировкой импорта, загрузка модели падает |
-| GPU-режим недоступен | Факт | `onnxruntime 1.32` даёт только `CPUExecutionProvider`. Для GPU менять пакет на `onnxruntime-directml` |
-| `xlrd` не установлен | Факт | Импорт `.xls` недоступен; в `.spec` добавлен условно, при установке пакета пересобрать |
-| Приложение пишет в `data/` рядом с exe | Средняя | Решение в `resolve_paths()`. Но если пользователь положит поставку на read-only носитель — `%LOCALAPPDATA%` спасает |
-| Двойной запуск приложения | Низкая | Не решено: SQLite не любит конкурентную запись. Можно добавить mutex-замок |
-
----
-
-## 6. Что нужно решить до первой сборки
-
-1. **Куда ставить по умолчанию.** Сейчас `DefaultDirName={autopf}\studentCV-YaVKA`
-   + `PrivilegesRequired=lowest`. Логичнее `{localappdata}\Programs\...` — тогда
-   `data/` гарантированно рядом с exe и без танцев с `%LOCALAPPDATA%`.
-2. **Возить ли `data/` в установщике.** Сейчас нет: на чистом машинах будет пустая
-   база. Если нужно перенести твоих студентов и эталоны — добавить
-   `Source: "..\data\*"` с флагом `onlyifdoesntexist`, но тогда в инсталлятор
-   попадут реальные фото людей.
-3. **Иконка exe.** Сейчас `icon=None`. Нужен `.ico` (можно сгенерировать из PNG).
-4. **Версия и имя.** В `.iss` стоит `1.0.0`; `config.APP_EXE = "Я.В.К.А"` задает имя
-   exe и папки данных — менять потом больно, база уже лежит по этому пути.
-
----
-
-## 7. Порядок, в котором я это делал бы
-
-1. Установить сборщик (3.1) — **нужна сеть, твое разрешение**.
-2. Первая сборка → `prepare_bundle.py --check` → допиливать `.spec` по списку
-   недостающего.
-3. Прогон раздела 4 на собранном exe.
-4. Только после этого — `.iss` и проверка установки.
-
-Временные зонды (`_build_probe*.py`, `_check_*.py`) остаются в корне и игнорируются
-git'ом (`/_*.py`) — они пригодятся при отладке сборки. Скажи, если убрать.
