@@ -398,6 +398,8 @@ class RecognitionService:
         self._fps = 0.0
         self._matcher = None
         self.provider_used = "—"
+        # Откуда взялись модели: своя папка рядом с exe или ~/.insightface.
+        self.model_source: str | None = None
         self.failed: str | None = None
 
     # ------------------------------------------------------------------ #
@@ -464,6 +466,13 @@ class RecognitionService:
         # face.PROVIDERS читается внутри load_app() при каждом вызове.
         cv_face.PROVIDERS = list(providers)
 
+        # Тот же приём для пути к моделям: load_app() жёстко зовёт
+        # FaceAnalysis(name="buffalo_l"), что означает ~/.insightface. Если рядом
+        # с exe лежит папка models/buffalo_l с двумя .onnx, подменяем имя путём к
+        # ней — InsightFace принимает прямой путь к каталогу и не пытается ничего
+        # скачать. cv_module при этом остаётся нетронутым.
+        self.model_source = self._point_models_at_bundle(cv_face)
+
         self.provider_used = description
 
         processor = cv_face.FaceProcessor()
@@ -472,7 +481,38 @@ class RecognitionService:
         self.processor = processor
         self._matcher = FaceMatcher(threshold=self.threshold)
 
-        self._status(f"Модель загружена ({description})")
+        self._status(f"Модель загружена ({description}; {self.model_source})")
+
+    @staticmethod
+    def _point_models_at_bundle(cv_face) -> str:
+        """Направляет FaceAnalysis в models/ рядом с exe, если она там есть.
+
+        cv_module изменять нельзя (README, «Готовый CV-модуль»), поэтому подменяем
+        имя модели на путь — так же, как подменяется cv_face.PROVIDERS. InsightFace
+        трактует name как каталог, если он существует, и тогда ничего не качает.
+
+        Возвращает, откуда взялись модели, — это видно в логе запуска.
+        """
+
+        folder = config.bundled_model_dir()
+
+        if folder is None:
+            return "каталог ~/.insightface"
+
+        # Оригинальный класс запоминается один раз: load_model() могут вызвать
+        # несколько раз (смена режима вычислений), а оборачивать обёртку нельзя.
+        original = getattr(cv_face, "_bundled_face_analysis", None) or cv_face.FaceAnalysis
+        cv_face._bundled_face_analysis = original
+
+        def face_analysis(*args, **kwargs):
+            if kwargs.get("name") == config.MODEL_NAME:
+                kwargs["name"] = str(folder)
+
+            return original(*args, **kwargs)
+
+        cv_face.FaceAnalysis = face_analysis
+
+        return str(folder)
 
     def reload_gallery(self) -> int:
         """Перечитывает эталоны из БД. Возвращает число людей с эталонами.

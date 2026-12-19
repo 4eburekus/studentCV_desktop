@@ -35,3 +35,8 @@ venv/
 /manifest.txt
 
 /my_checks
+
+# Артефакты сборки (PyInstaller + Inno Setup). Папка поставки весит гигабайты,
+# в репозитории ей не место; собирается заново по yavka.spec.
+/build/
+/dist/

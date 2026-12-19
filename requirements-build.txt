@@ -1,0 +1,22 @@
+# ---------------------------------------------------------------------------
+# Зависимости СБОРКИ. Не нужны для работы приложения и не входят в requirements.txt.
+#
+# Установка (только в .venv, требует сети):
+#   .venv\Scripts\python.exe -m pip install -r requirements-build.txt
+#
+# PyInstaller в проекте отсутствует — это проверено (find_spec -> None), поэтому
+# сборка невозможна, пока этот файл не установлен.
+# ---------------------------------------------------------------------------
+
+# Сам сборщик. 6.11+ — из-за поддержки PySide6 6.8+ и корректной onedir-раскладки
+# (в старых версиях часть Qt-плагинов не уезжала в _internal).
+pyinstaller>=6.11
+
+# Готовые hooks для PySide6, cv2, onnxruntime, scipy, skimage. Ставится вместе с
+# pyinstaller, но объявляем явно: без него collect_all для cv2/onnxruntime собирает
+# не все нативные DLL.
+pyinstaller-hooks-contrib>=2024.10
+
+# Inno Setup (installer\yavka.iss) — внешний установщик, НЕ pip-пакет:
+#   winget install JRSoftware.InnoSetup
+# или инсталлятор с jrsoftware.org/innopack.html

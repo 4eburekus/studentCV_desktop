@@ -7,25 +7,147 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "Учёт посещаемости"
 
-# Корень проекта — папка, в которой лежат main.py, cv_module и data/.
-# Родитель, а не cwd: приложение должно находить свои файлы при запуске из
-# любой папки (ярлык, проводник, «python main.py» из cmd).
-BASE_DIR = Path(__file__).resolve().parents[1]
+# Имя запускаемого файла — оно же имя папки поставки и папки данных в
+# %LOCALAPPDATA%, если рядом с exe писать нельзя.
+APP_EXE = "Я.В.К.А"
 
-DATA_DIR = BASE_DIR / "data"
+# В собранном виде (PyInstaller --onedir) модули лежат в _internal/ рядом с exe,
+# поэтому __file__ указывает внутрь _internal, а не в корень поставки. Данные и
+# модели при этом живут рядом с exe, значит корень берётся от самого запускаемого
+# файла. В исходниках всё как раньше — родитель пакета.
+FROZEN = bool(getattr(sys, "frozen", False))
+
+# Папка репозитория: она остаётся правильной и в собранном виде, потому что
+# считается от __file__, а не от exe. Нужна как fallback для ~/.insightface.
+SOURCE_DIR = Path(__file__).resolve().parents[1]
+
+
+@dataclass(frozen=True)
+class Paths:
+    """Корни приложения: где код, где данные, где модели."""
+
+    base_dir: Path       # папка поставки: в ней exe, data/ и models/
+    resources_dir: Path  # куда легли исходники: в onedir это .../_internal
+    data_dir: Path
+    models_dir: Path
+
+    @property
+    def cv_dir(self) -> Path:
+        """Готовый CV-модуль: в onedir он замораживается внутрь _internal."""
+
+        return self.resources_dir / "cv_module" / "insightface"
+
+
+def resolve_paths(
+    frozen: bool = FROZEN,
+    executable: str | Path | None = None,
+    meipass: str | Path | None = None,
+    local_appdata: str | Path | None = None,
+) -> Paths:
+    """Собирает корни приложения для режима запуска — исходники или собранный exe.
+
+    Функция, а не модульный код, намеренно: её можно проверить на любой раскладке,
+    не подменяя sys.frozen и не перечитывая config. Перечитывание ломало бы всё
+    вокруг — dataclass-ы из перечитанного модуля перестают быть равны объектам,
+    созданным до перечитывания.
+    """
+
+    if not frozen:
+        base = SOURCE_DIR
+        data = base / "data"
+
+        return Paths(base, base, data, base / "models")
+
+    exe = Path(executable or sys.executable)
+    base = exe.resolve().parent
+    # _MEIPASS — каталог ресурсов, в onedir это .../_internal.
+    resources = Path(meipass or getattr(sys, "_MEIPASS", base / "_internal")).resolve()
+
+    sibling = base / "data"
+    data = sibling if _is_writable(sibling) else _fallback_data_dir(local_appdata, base)
+
+    return Paths(base, resources, data, base / "models")
+
+
+def _fallback_data_dir(local_appdata: str | Path | None, base: Path) -> Path:
+    """Куда класть данные, если рядом с exe писать нельзя.
+
+    Без LOCALAPPDATA (бывает в сервисе или при странном окружении) отступать
+    некуда: оставляем data/ там же, где она и так была бы.
+    """
+
+    value = local_appdata or os.environ.get("LOCALAPPDATA")
+
+    if not value:
+        return base / "data"
+
+    return Path(value) / APP_EXE / "data"
+
+
+def _is_writable(folder: Path) -> bool:
+    """Можно ли реально писать в папку.
+
+    os.access на Windows смотрит только признак «только для чтения» и не учитывает
+    ACL, поэтому для Program Files он врёт: возвращает True, а запись падает с
+    PermissionError. Единственная честная проверка — попытаться создать файл.
+    """
+
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        probe = folder / ".write-probe"
+        probe.write_bytes(b"")
+        probe.unlink()
+
+        return True
+    except OSError:
+        return False
+
+
+PATHS = resolve_paths()
+
+BASE_DIR = PATHS.base_dir
+RESOURCES_DIR = PATHS.resources_dir
+MODELS_DIR = PATHS.models_dir
+
+DATA_DIR = PATHS.data_dir
 DB_PATH = DATA_DIR / "attendance.db"
 PHOTOS_DIR = DATA_DIR / "photos"
 EXPORT_DIR = DATA_DIR / "exports"
 
 # Готовый CV-модуль. Его файлы импортируют друг друга плоскими импортами
 # (from face import ...), поэтому в sys.path добавляется сама папка.
-CV_DIR = BASE_DIR / "cv_module" / "insightface"
+CV_DIR = PATHS.cv_dir
+
+# Имя модели совпадает с каталогом, который создаёт InsightFace при скачивании,
+# поэтому одна и та же папка годится и для ~/.insightface, и для поставки.
+MODEL_NAME = "buffalo_l"
+
+# Нужны ровно эти два файла: детектор и recognition. Остальные три из buffalo_l
+# (landmark_2d_106, landmark_3d_68, genderage) приложение не читает — см.
+# cv_module/insightface/face.py, где allowed_modules ограничен двумя модулями.
+MODEL_FILES = ("det_10g.onnx", "w600k_r50.onnx")
+
+
+def bundled_model_dir() -> Path | None:
+    """Папка models/buffalo_l рядом с exe, если в ней лежат нужные .onnx.
+
+    Возвращает None, когда своей папки нет (запуск из исходников) — тогда
+    InsightFace берёт ~/.insightface и скачивает модель сам, как раньше.
+    """
+
+    folder = MODELS_DIR / MODEL_NAME
+
+    if all((folder / name).is_file() for name in MODEL_FILES):
+        return folder
+
+    return None
 
 # Порог сходства из замеров cv_module/insightface/compare.py: камера против
 # своего эталона даёт 0.64-0.74, против чужих фото не выше 0.17.
