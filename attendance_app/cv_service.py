@@ -374,6 +374,10 @@ class RecognitionService:
         self._journal_id: int | None = db.get_setting("active_journal_id")
         self._journal_title: str = ""
         self._journal_group: str | None = None
+        # Группы журнала и их ключи: журнал ведут сразу на подгруппы («4а» + «4б»),
+        # и сверять студента с одной подписью нельзя.
+        self._journal_groups: list[str] = []
+        self._journal_group_keys: set[str] = set()
         self._no_journal_warned = False
         self._other_group: set[int] = set()
 
@@ -661,6 +665,12 @@ class RecognitionService:
     def journal_group(self) -> str | None:
         return self._journal_group
 
+    @property
+    def journal_groups(self) -> list[str]:
+        """Группы, студенты которых попадают в текущий журнал."""
+
+        return list(self._journal_groups)
+
     def set_journal(self, journal_id: int | None) -> bool:
         """Переключает журнал, в который пишет камера.
 
@@ -673,6 +683,8 @@ class RecognitionService:
         self._journal_id = journal_id if row is not None else None
         self._journal_title = Database.journal_title(row) if row is not None else ""
         self._journal_group = row["group_number"] if row is not None else None
+        self._journal_groups = self.db.journal_group_list(journal_id) if row is not None else []
+        self._journal_group_keys = {names.group_key(g) for g in self._journal_groups}
 
         self.db.set_setting("active_journal_id", self._journal_id)
 
@@ -1035,10 +1047,8 @@ class RecognitionService:
 
         group = db.student_group(student_id)
 
-        if self._journal_group is not None and names.group_key(group) != names.group_key(
-            self._journal_group
-        ):
-            # Узнавание работает по всей базе, а журнал — только своей группы.
+        if self._journal_group_keys and names.group_key(group) not in self._journal_group_keys:
+            # Узнавание работает по всей базе, а журнал — только своих групп.
             # Сравнение регистронезависимое: SQLite lower()/NOCASE складывают
             # только ASCII, а номера групп у нас кириллицей.
             self._skip_other_group(student_id, group)
@@ -1095,9 +1105,10 @@ class RecognitionService:
         self._other_group.add(student_id)
 
         who = self.index.display_name(student_id) if self.index else f"#{student_id}"
+        expected = " + ".join(self._journal_groups) or self._journal_group or "?"
         self._status(
             f"{who} — группа {group or '?'}, а журнал «{self._journal_title}» для "
-            f"{self._journal_group or '?'}: отметка не поставлена"
+            f"{expected}: отметка не поставлена"
         )
 
     def _status(self, message: str) -> None:

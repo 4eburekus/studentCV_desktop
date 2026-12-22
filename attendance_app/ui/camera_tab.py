@@ -577,8 +577,13 @@ class CameraTab(QWidget):
             return
 
         title = self.db.journal_title(row)
+        groups = self.db.journal_group_list(row["id"])
         self.journal_label.setText(f"пишет в журнал: {title}")
         self.journal_label.setStyleSheet("color: #1b5e20; font-weight: bold;")
+        # Состав показываем, потому что подпись — не группа: у журнала «23-ИСбо-4»
+        # студентов с такой группой в базе нет, они из «4а» и «4б».
+        composition = f"\nГруппы журнала: {', '.join(groups)}" if len(groups) > 1 else ""
         self.journal_label.setToolTip(
             "Отметки с камеры идут в этот журнал. Сменить — на вкладке «Журнал»."
+            + composition
         )

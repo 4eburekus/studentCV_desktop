@@ -36,6 +36,74 @@ def group_key(value: str) -> str:
     return GROUP_SPACES.sub("", str(value or "").strip()).casefold()
 
 
+# Суффикс подгруппы: буква кириллицы после цифры на конце номера. «23-ИСбо-4б»
+# — подгруппа «б» группы «23-ИСбо-4». Именно так в универе делят поток на две
+# половины, и журнал ведут на обе сразу.
+#
+# Только «а» и «б»: группа «23-ИСбо-4в» остаётся самостоятельной, потому что
+# трёх подгрупп в таком делении не бывает, а лишняя буква в номере — обычно
+# часть названия, а не половина потока.
+SUBGROUP = re.compile(r"^(?P<base>.*\d)(?P<suffix>[аб])$")
+
+
+def split_subgroup(value: str) -> tuple[str, str]:
+    """(база, суффикс) для группы-подгруппы, иначе (группа, "").
+
+    «23-ИСбо-4б» -> («23-ИСбо-4», «б»); «ИС-21» -> («ИС-21», "").
+    """
+
+    group = clean_group(value)
+    match = SUBGROUP.match(group)
+
+    if match is None:
+        return group, ""
+
+    return match.group("base"), match.group("suffix")
+
+
+def subgroup_partner(value: str) -> str:
+    """Вторая подгруппа той же группы: «4а» -> «4б», «4б» -> «4а».
+
+    Пусто, если группа не похожа на подгруппу.
+    """
+
+    base, suffix = split_subgroup(value)
+
+    if not suffix:
+        return ""
+
+    return base + ("б" if suffix == "а" else "а")
+
+
+def group_label(groups: list[str] | tuple[str, ...] | str) -> str:
+    """Подпись набора групп для заголовка журнала и имени файла выгрузки.
+
+    Одна группа показывается своим номером. Несколько — общим основанием, если
+    это подгруппы одной группы («4а» + «4б» -> «4»); иначе перечислением через
+    «+» («ИС-21 + ИС-22»).
+    """
+
+    if isinstance(groups, str):
+        groups = [groups]
+
+    items = [clean_group(item) for item in groups if clean_group(item)]
+
+    if not items:
+        return ""
+
+    if len(items) == 1:
+        return items[0]
+
+    bases = {split_subgroup(item)[0] for item in items}
+    suffixes = {split_subgroup(item)[1] for item in items}
+
+    # Все элементы — подгруппы одной базы и ни одна не совпадает с базой.
+    if len(bases) == 1 and all(suffixes) and not any(group_key(b) in suffixes for b in bases):
+        return next(iter(bases))
+
+    return " + ".join(items)
+
+
 def normalize(value: str) -> str:
     """Вид имени, по которому сравниваем: нижний регистр, ё->е, один пробел.
 

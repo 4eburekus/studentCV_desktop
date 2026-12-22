@@ -66,6 +66,22 @@ CREATE TABLE IF NOT EXISTS lesson_days (
     PRIMARY KEY (journal_id, lesson_date)
 );
 
+/*
+ * Группы журнала. Один журнал ведут сразу несколько групп: поток делят на
+ * подгруппы «23-ИСбо-4а» и «23-ИСбо-4б», дисциплину читают общую, поэтому и
+ * журнал заводят на обе.
+ *
+ * journals.group_number остаётся и используется как ПОДПИСЬ — для заголовка
+ * выгрузки и имени файла («23-ИСбо-4»). Список студентов берётся отсюда.
+ * Студентов при этом не переименовываем: у существующих журналов подгруппы
+ * свои отметки, и перенос группы оставил бы их висящими на чужих людях.
+ */
+CREATE TABLE IF NOT EXISTS journal_group_links (
+    journal_id   INTEGER NOT NULL REFERENCES journals (id) ON DELETE CASCADE,
+    group_number TEXT NOT NULL,
+    PRIMARY KEY (journal_id, group_number)
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -78,6 +94,14 @@ CREATE INDEX IF NOT EXISTS idx_journals_group ON journals (group_number);
 
 # Колонка, появление которой означает «схема уже с журналами».
 _MARKER_COLUMN = "journal_id"
+
+# Число студентов журнала. Считается по связям групп, а не по подписи
+# journals.group_number: журнал может вестись на несколько подгрупп сразу.
+_STUDENT_COUNT = (
+    "       (SELECT COUNT(*) FROM students s WHERE s.group_number IN "
+    "        (SELECT group_number FROM journal_group_links l WHERE l.journal_id = j.id))"
+    " AS student_count"
+)
 
 
 class Database:
@@ -100,6 +124,7 @@ class Database:
             self.conn.execute("PRAGMA journal_mode = WAL")
             self._migrate()
             self.conn.executescript(SCHEMA)
+            self._ensure_journal_links()
 
         self.conn.commit()
 
@@ -181,14 +206,32 @@ class Database:
     # Журналы (дисциплина + группа)
     # ------------------------------------------------------------------ #
 
-    def add_journal(self, subject: str, group_number: str) -> int | None:
-        """Создаёт журнал. None, если такая пара (дисциплина, группа) уже есть."""
+    def add_journal(
+        self, subject: str, group_number: str, groups: list[str] | None = None
+    ) -> int | None:
+        """Создаёт журнал. None, если такая пара (дисциплина, группа) уже есть.
+
+        group_number — подпись журнала: она идёт в заголовок выгрузки и в имя
+        файла. groups — чьи студенты попадают в журнал; по умолчанию это сама
+        подпись. Для подгрупп их передают отдельно: журнал «23-ИСбо-4» ведётся на
+        группы «23-ИСбо-4а» и «23-ИСбо-4б», а студентов в группе с таким
+        названием в базе нет и не предвидится.
+        """
 
         subject = (subject or "").strip()
         group_number = self.canonical_group(group_number)
 
         if not subject or not group_number:
             raise ValueError("Нужно указать и дисциплину, и группу")
+
+        # Если состав передан — верим ему целиком, подпись в группы не добавляем:
+        # для «4а» + «4б» подпись «23-ИСбо-4» группой не является, а для
+        # «ИС-21 + ИС-22» так и вовсе стала бы фантомной группой в фильтре.
+        # Без состава журнал ведётся на одну группу — ею и является подпись.
+        linked = self.journal_groups_canonical(groups) if groups else [group_number]
+
+        if not linked:
+            linked = [group_number]
 
         try:
             cursor = self.conn.execute(
@@ -198,8 +241,80 @@ class Database:
         except sqlite3.IntegrityError:
             return None
 
+        journal_id = int(cursor.lastrowid)
+
+        for group in dict.fromkeys(linked):
+            self.conn.execute(
+                "INSERT OR IGNORE INTO journal_group_links (journal_id, group_number) VALUES (?, ?)",
+                (journal_id, group),
+            )
+
         self.conn.commit()
-        return int(cursor.lastrowid)
+        return journal_id
+
+    def journal_groups_canonical(self, groups: list[str]) -> list[str]:
+        """Написания групп как они записаны у студентов, без пропусков и повторов."""
+
+        result = []
+
+        for group in groups or []:
+            canonical = self.canonical_group(group)
+
+            if canonical and canonical not in result:
+                result.append(canonical)
+
+        return result
+
+    def set_journal_groups(self, journal_id: int, groups: list[str]) -> list[str]:
+        """Записывает состав групп журнала. Возвращает то, что записалось.
+
+        Состав меняется только у журнала без отметок — см. rename_journal:
+        отметки привязаны к студентам, а студенты к группе журнала.
+        """
+
+        linked = self.journal_groups_canonical(groups)
+
+        if not linked:
+            raise ValueError("Нужна хотя бы одна группа")
+
+        self.conn.execute(
+            "DELETE FROM journal_group_links WHERE journal_id = ?", (journal_id,)
+        )
+
+        for group in linked:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO journal_group_links (journal_id, group_number) VALUES (?, ?)",
+                (journal_id, group),
+            )
+
+        self.conn.commit()
+
+        return linked
+
+    def journal_group_list(self, journal_id: int) -> list[str]:
+        """Группы, студенты которых входят в журнал."""
+
+        rows = self.conn.execute(
+            "SELECT group_number FROM journal_group_links WHERE journal_id = ? "
+            "ORDER BY group_number",
+            (journal_id,),
+        ).fetchall()
+
+        return [row["group_number"] for row in rows]
+
+    def _ensure_journal_links(self) -> None:
+        """Догоняет связи у журналов, созданных до появления нескольких групп.
+
+        Идемпотентно и дёшево: запускается при каждом открытии базы. Без него
+        старый журнал показал бы пустой список студентов.
+        """
+
+        self.conn.execute(
+            "INSERT OR IGNORE INTO journal_group_links (journal_id, group_number) "
+            "SELECT id, group_number FROM journals "
+            "WHERE id NOT IN (SELECT journal_id FROM journal_group_links)"
+        )
+        self.conn.commit()
 
     def canonical_group(self, group_number: str) -> str:
         """Написание группы, как оно записано у студентов.
@@ -236,6 +351,15 @@ class Database:
         if not subject or not group_number:
             raise ValueError("Нужно указать и дисциплину, и группу")
 
+        old = self.conn.execute(
+            "SELECT group_number FROM journals WHERE id = ?", (journal_id,)
+        ).fetchone()
+
+        if old is None:
+            return False
+
+        old = old["group_number"]
+
         try:
             self.conn.execute(
                 "UPDATE journals SET subject = ?, group_number = ? WHERE id = ?",
@@ -244,6 +368,20 @@ class Database:
         except sqlite3.IntegrityError:
             self.conn.rollback()
             return False
+
+        # Подпись и список групп должны остаться в согласии. Группа меняется либо
+        # написанием («ис-21» -> «ИС-21»), либо у журнала без отметок — в обоих
+        # случаях старая подпись в связях заменяется на новую, а прочие группы
+        # (подгруппы) остаются как были.
+        if old != group_number:
+            self.conn.execute(
+                "DELETE FROM journal_group_links WHERE journal_id = ? AND group_number = ?",
+                (journal_id, old),
+            )
+            self.conn.execute(
+                "INSERT OR IGNORE INTO journal_group_links (journal_id, group_number) VALUES (?, ?)",
+                (journal_id, group_number),
+            )
 
         self.conn.commit()
         return True
@@ -277,7 +415,7 @@ class Database:
             "SELECT j.*, "
             "       (SELECT COUNT(*) FROM lesson_days d WHERE d.journal_id = j.id) AS day_count, "
             "       (SELECT COUNT(*) FROM attendance a WHERE a.journal_id = j.id) AS mark_count, "
-            "       (SELECT COUNT(*) FROM students s WHERE s.group_number = j.group_number) AS student_count "
+            + _STUDENT_COUNT + " "
             "FROM journals j WHERE j.id = ?",
             (journal_id,),
         ).fetchone()
@@ -295,13 +433,15 @@ class Database:
             "SELECT j.id, j.subject, j.group_number, "
             "       (SELECT COUNT(*) FROM lesson_days d WHERE d.journal_id = j.id) AS day_count, "
             "       (SELECT COUNT(*) FROM attendance a WHERE a.journal_id = j.id) AS mark_count, "
-            "       (SELECT COUNT(*) FROM students s WHERE s.group_number = j.group_number) AS student_count "
+            + _STUDENT_COUNT + " "
             "FROM journals j "
         )
         params: list = []
 
         if group_number:
-            sql += "WHERE j.group_number = ? "
+            # По связям, а не по подписи: журнал двух подгрупп должен найтись по
+            # каждой из них, иначе фильтр «ИС-21» скрыл бы журнал «ИС-21 + ИС-22».
+            sql += "WHERE j.id IN (SELECT journal_id FROM journal_group_links WHERE group_number = ?) "
             params.append(group_number)
 
         sql += "ORDER BY j.group_number, j.subject"
@@ -312,7 +452,7 @@ class Database:
         """Группы, для которых уже есть журналы (для фильтра списка)."""
 
         rows = self.conn.execute(
-            "SELECT DISTINCT group_number FROM journals ORDER BY group_number"
+            "SELECT DISTINCT group_number FROM journal_group_links ORDER BY group_number"
         ).fetchall()
 
         return [row["group_number"] for row in rows]
@@ -396,14 +536,41 @@ class Database:
         ).fetchone()
 
     def students_of_journal(self, journal_id: int) -> list[sqlite3.Row]:
-        """Студенты группы, для которой заведён журнал."""
+        """Студенты всех групп журнала.
 
-        journal = self.get_journal(journal_id)
+        Берётся из связей, а не из подписи journals.group_number: у журнала двух
+        подгрупп подписи («23-ИСбо-4») нет ни у одного студента.
+        """
 
-        if journal is None:
+        groups = self.journal_group_list(journal_id)
+
+        if not groups:
+            journal = self.get_journal(journal_id)
+
+            if journal is None:
+                return []
+
+            groups = [journal["group_number"]]
+
+        return self.students_of_groups(groups)
+
+    def students_of_groups(self, groups: list[str]) -> list[sqlite3.Row]:
+        """Студенты нескольких групп одним списком, в порядке группы и фамилии."""
+
+        if not groups:
             return []
 
-        return self.students(group_number=journal["group_number"])
+        marks = ", ".join("?" for _ in groups)
+
+        return self.conn.execute(
+            "SELECT s.id, s.group_number, s.full_name, "
+            "       COUNT(r.id) AS ref_count "
+            "FROM students s "
+            "LEFT JOIN references_ r ON r.student_id = s.id "
+            f"WHERE s.group_number IN ({marks}) "
+            "GROUP BY s.id ORDER BY s.group_number, s.full_name",
+            groups,
+        ).fetchall()
 
     def student_group(self, student_id: int) -> str | None:
         row = self.conn.execute(
@@ -578,7 +745,10 @@ class Database:
         if journal is None:
             return [], [], {}
 
-        students = self.students(group_number=journal["group_number"])
+        # Состав групп, а не подпись: у журнала «23-ИСбо-4» студентов с такой
+        # группой в базе нет, они из «4а» и «4б». Таблица и выгрузка строятся
+        # отсюда, поэтому сверка по group_number давала бы пустой журнал.
+        students = self.students_of_journal(journal_id)
 
         params = [journal_id]
         conditions = ["a.journal_id = ?"]

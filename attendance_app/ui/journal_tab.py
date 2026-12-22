@@ -21,6 +21,8 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QSpinBox,
@@ -30,7 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import config
+from .. import config, names
 
 COLORS = {
     status: QColor(hex_value) for status, hex_value in config.COLORS.items()
@@ -164,41 +166,67 @@ def parse_cell(raw: str) -> tuple[str | None, str]:
 
 
 class JournalDialog(QDialog):
-    """Создание или правка журнала: дисциплина + группа.
+    """Создание журнала: дисциплина + одна или несколько групп.
 
-    Группа — редактируемый combobox: обычно берут уже импортированную, но можно
-    написать и новую, студентов в неё загрузят позже.
+    Несколько групп нужно потому, что поток делят на подгруппы («23-ИСбо-4а» и
+    «23-ИСбо-4б»), а дисциплину читают общую: журнал заводят сразу на обеих, и
+    строками таблицы становятся студенты обеих.
+
+    Подпись журнала (та, что идёт в заголовок выгрузки и в имя файла) выводится из
+    выбранных групп: «4а» + «4б» -> «4», а «ИС-21» + «ИС-22» -> «ИС-21 + ИС-22».
+    Отдельного поля для неё нет, чтобы подпись не могла разойтись с составом.
+
+    locked=True — правка журнала: состав групп уже зафиксирован отметками и
+    меняться не может, поэтому список только для чтения.
     """
 
     def __init__(
         self,
         parent=None,
         subject: str = "",
-        group: str = "",
         groups=(),
+        selected=(),
+        label: str = "",
         students_in_group=None,
+        locked: bool = False,
     ):
         super().__init__(parent)
 
-        self.setWindowTitle("Журнал дисциплины")
+        self.setWindowTitle("Журнал дисциплины" if not locked else "Переименовать журнал")
         self._count = students_in_group or (lambda group: 0)
+        self._locked = locked
+        self._locked_label = label
+        self._locked_groups = list(selected)
 
         form = QFormLayout(self)
 
         self.subject = QLineEdit(subject)
         self.subject.setPlaceholderText("например: Математический анализ")
-        self.subject.setToolTip("Название задаёшь ты; оно попадёт в заголовки выгрузок.")
+        self.subject.setToolTip("Задайте название дисциплины; оно попадёт в заголовки выгрузок.")
         form.addRow("Дисциплина:", self.subject)
 
-        self.group = QComboBox()
-        self.group.setEditable(True)
-        self.group.addItems(list(groups))
-        self.group.setCurrentText(group)
-        self.group.setToolTip(
-            "Группа определяет, чьи ФИО попадут в строки таблицы. "
-            "Список берётся из импортированных студентов."
+        self.group_list = QListWidget()
+        self.group_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.group_list.setMaximumHeight(190)
+        self.group_list.setToolTip(
+            "Отметьте одну группу или несколько: в журнал попадут студенты всех "
+            "отмеченных групп. Список взят из импортированных студентов."
         )
-        form.addRow("Группа:", self.group)
+
+        for group in groups:
+            self._add_group_item(group, checked=group in set(selected))
+
+        form.addRow("Группы журнала:", self.group_list)
+
+        row = QHBoxLayout()
+        self.extra = QLineEdit()
+        self.extra.setPlaceholderText("Группы нет в списке — добавьте ее")
+        self.extra.returnPressed.connect(self._add_extra_group)
+        self.add_group = QPushButton("Добавить")
+        self.add_group.clicked.connect(self._add_extra_group)
+        row.addWidget(self.extra)
+        row.addWidget(self.add_group)
+        form.addRow(row)
 
         self.hint = QLabel("")
         self.hint.setWordWrap(True)
@@ -212,28 +240,102 @@ class JournalDialog(QDialog):
         box.rejected.connect(self.reject)
         form.addRow(box)
 
-        self.group.currentTextChanged.connect(self._refresh_hint)
+        self.group_list.itemChanged.connect(self._refresh_hint)
+
+        if locked:
+            # Состав зафиксирован отметками: снять группу означало бы спрятать
+            # уже поставленные отметки, а добавить — задним числом переписать журнал.
+            self.group_list.setEnabled(False)
+            self.extra.setEnabled(False)
+            self.add_group.setEnabled(False)
+
         self._refresh_hint()
         self.subject.setFocus()
 
-    def _refresh_hint(self, _text: str = "") -> None:
-        group = self.group.currentText().strip()
+    def _add_group_item(self, group: str, checked: bool) -> None:
+        item = QListWidgetItem()
+        item.setData(Qt.ItemDataRole.UserRole, group)
+        item.setText(f"{group} — {len(self._count(group))} студ.")
+        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        item.setCheckState(
+            Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        )
+        self.group_list.addItem(item)
 
-        if not group:
-            self.hint.setText("Укажите группу — по ней определяются студенты в строках.")
+    def _add_extra_group(self) -> None:
+        group = names.clean_group(self.extra.text())
+
+        if not group or group in self.selected_groups():
             return
 
-        count = len(self._count(group))
+        self._add_group_item(group, checked=True)
+        self.extra.clear()
+        # itemChanged не срабатывает на добавление (item ещё не в списке), поэтому
+        # подсказку обновляем сами — иначе она останется «отметь группу».
+        self._refresh_hint()
 
-        if count:
-            self.hint.setText(f"Студентов в группе «{group}»: {count}")
-        else:
+    def selected_groups(self) -> list[str]:
+        result = []
+
+        for index in range(self.group_list.count()):
+            item = self.group_list.item(index)
+
+            if item.checkState() == Qt.CheckState.Checked:
+                result.append(item.data(Qt.ItemDataRole.UserRole))
+
+        return result
+
+    def _refresh_hint(self, *_args) -> None:
+        if self._locked:
             self.hint.setText(
-                f"В группе «{group}» пока нет студентов — импортируйте их на вкладке «Студенты»."
+                "Состав групп менять нельзя: к журналу уже привязаны отметки. "
+                "Здесь можно поправить только название дисциплины."
             )
+            return
 
-    def values(self) -> tuple[str, str]:
-        return self.subject.text().strip(), self.group.currentText().strip()
+        groups = self.selected_groups()
+
+        if not groups:
+            self.hint.setText("Отметьте хотя бы одну группу — по ней определяться студенты в строках журнала.")
+            return
+
+        label = names.group_label(groups)
+        suffix = "" if label == " + ".join(groups) else f", подпись журнала: «{label}»"
+
+        self.hint.setText(
+            f"Групп: {len(groups)}, студентов суммарно: {self._total(groups)}{suffix}. "
+            "Отметьте группу и её подгруппу вместе — студенты групп соединятся."
+        )
+
+    def _total(self, groups: list[str]) -> int:
+        """Сколько студентов дадут отмеченные группы, без повторов.
+
+        Считаем по идентификаторам: группа и её подгруппа могут пересекаться,
+        если студент записан в обе, а удваивать строки журнала это не должно.
+        """
+
+        seen: set[int] = set()
+
+        for group in groups:
+            for student in self._count(group) or []:
+                seen.add(int(student["id"]))
+
+        return len(seen)
+
+    def values(self) -> tuple[str, str, list[str]]:
+        """(дисциплина, подпись, группы).
+
+        В locked-режиме состав возвращается исходный, а не снятый с чекбоксов:
+        список отключён для пользователя, но программно состояние всё равно можно
+        менять, а молча потерять группу журнала — значит спрятать её отметки.
+        """
+
+        if self._locked:
+            return self.subject.text().strip(), self._locked_label, list(self._locked_groups)
+
+        groups = self.selected_groups()
+
+        return self.subject.text().strip(), names.group_label(groups), groups
 
 
 class AddDayDialog(QDialog):
@@ -699,19 +801,19 @@ class JournalTab(QWidget):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
-        subject, group = dialog.values()
+        subject, label, chosen = dialog.values()
 
-        if not subject or not group:
-            QMessageBox.warning(self, "Новый журнал", "Нужно заполнить и дисциплину, и группу.")
+        if not subject or not chosen:
+            QMessageBox.warning(self, "Новый журнал", "Нужно заполнить дисциплину и отметить группы.")
             return
 
-        if self.db.journal_by_name(subject, group) is not None:
+        if self.db.journal_by_name(subject, label) is not None:
             QMessageBox.warning(
-                self, "Такой журнал уже есть", f"«{subject}» для группы {group} уже существует."
+                self, "Такой журнал уже есть", f"«{subject}» для группы {label} уже существует."
             )
             return
 
-        journal_id = self.db.add_journal(subject, group)
+        journal_id = self.db.add_journal(subject, label, groups=chosen)
 
         self.reload()
         self.journal_box.setCurrentIndex(max(0, self.journal_box.findData(journal_id)))
@@ -719,7 +821,8 @@ class JournalTab(QWidget):
 
         students = self.db.students_of_journal(journal_id)
         self.window.set_status(
-            f"Создан журнал «{subject} — {group}» (студентов в группе: {len(students)})"
+            f"Создан журнал «{subject} — {label}» "
+            f"(групп: {len(chosen)}, студентов: {len(students)})"
         )
 
     def _on_rename_journal(self) -> None:
@@ -732,30 +835,20 @@ class JournalTab(QWidget):
         dialog = JournalDialog(
             self,
             subject=row["subject"],
-            group=row["group_number"],
             groups=self.db.groups(),
+            selected=self.db.journal_group_list(row["id"]),
+            label=row["group_number"],
             students_in_group=lambda g: self.db.students(group_number=g),
+            locked=True,
         )
 
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
-        subject, group = dialog.values()
+        subject, group, _chosen = dialog.values()
 
         if not subject or not group:
             QMessageBox.warning(self, "Переименовать", "Нужно заполнить и дисциплину, и группу.")
-            return
-
-        if group != row["group_number"]:
-            # Отметки и даты принадлежат журналу, а студенты — группе. Перенос
-            # между группами оставил бы отметки на чужих людях.
-            QMessageBox.warning(
-                self,
-                "Группу менять нельзя",
-                f"В журнале уже есть отметки ({row['mark_count']}), а студенты привязаны "
-                f"к группе {row['group_number']}.\n\n"
-                "Создайте отдельный журнал для другой группы.",
-            )
             return
 
         if not self.db.rename_journal(row["id"], subject, group):
@@ -1251,11 +1344,13 @@ class JournalTab(QWidget):
             return
 
         if not self.db.students_of_journal(self._journal_id):
-            row = self.journal_row
+            groups = self.db.journal_group_list(self._journal_id) or [
+                self.journal_row["group_number"]
+            ]
             QMessageBox.information(
                 self,
                 "Добавить колонку",
-                f"В группе {row['group_number']} нет студентов. Импортируйте их "
+                f"В группах {', '.join(groups)} нет студентов. Импортируйте их "
                 "на вкладке «Студенты».",
             )
             return
